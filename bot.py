@@ -16,6 +16,8 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
 
+from config import load_settings
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -25,15 +27,17 @@ logger = logging.getLogger("pora-bot-v2-ai")
 # =====================================================================
 # KONFIGURATSIYA
 # =====================================================================
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-TARGET_CHANNEL_ID = int(os.environ["TARGET_CHANNEL_ID"])
+settings = load_settings(fallback_channel_id=-1005926489403)
+
+BOT_TOKEN = settings.bot_token
+TARGET_CHANNEL_ID = settings.target_channel_id
 ADMIN_IDS = {
     int(x.strip())
     for x in os.environ.get("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 }
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEY = settings.gemini_api_key
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
 DB_PATH = Path(os.environ.get("DB_PATH", "/tmp/pora_bot.db"))
