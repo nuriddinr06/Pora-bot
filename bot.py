@@ -8,8 +8,9 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import ClientTimeout, web
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
 
@@ -22,14 +23,27 @@ logger = logging.getLogger("pora-bot")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9033702894:AAEDBgSXyfJTUY3lLF1PRMujy7qtzqpwjX8")
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "-1005926489403"))
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6529215322"))
-DB_PATH = os.getenv("DB_PATH", "pora_bot.db")
+DB_PATH = os.getenv("DB_PATH", "pora_bot_v2.db")
+RESET_ON_START = os.getenv("RESET_ON_START", "1") == "1"
 
-bot = Bot(token=BOT_TOKEN)
+session = AiohttpSession(timeout=ClientTimeout(total=300, connect=30, sock_read=240))
+bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher()
 
 seen_unique_ids: set[str] = set()
+queued_juz: set[int] = set()
 juz_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 db_lock = asyncio.Lock()
+queue_lock = asyncio.Lock()
+merge_queue: asyncio.Queue[int] = asyncio.Queue()
+download_semaphore = asyncio.Semaphore(4)
+
+
+def get_db_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
 
 
 def get_juz_start_page(juz: int) -> int:
@@ -40,7 +54,6 @@ def parse_mushaf_page(text: str) -> dict | None:
     if not text:
         return None
 
-    # 1) Madina mushafi: "1 - Page (1 - Juz)" / "Page 2, Juz 1"
     m = re.search(
         r"(?:(?<!\d)(\d{1,3})\s*-\s*Page|Page\s*[-_:]?\s*(\d{1,3}))",
         text,
@@ -70,7 +83,6 @@ def parse_mushaf_page(text: str) -> dict | None:
             "is_first_4_pages": 1 <= part_in_juz <= 4,
         }
 
-    # 2) Zaxira format: "1-pora 1-qism"
     juz_match = re.search(r"(?:pora|juz|p)\s*[-_:]?\s*(\d{1,2})", text, re.IGNORECASE)
     if not juz_match:
         return None
@@ -118,11 +130,41 @@ async def notify_admin(text: str) -> None:
         try:
             await bot.send_message(ADMIN_ID, text)
         except Exception as exc:
-            logger.error("Admin xabar yuborishda xato: %s", exc)
+            logger.error("Admin xabar yuborishda xato: %r", exc)
 
 
-def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH)
+async def retry_async(coro_factory, retries: int = 4, base_delay: float = 4.0):
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            return await coro_factory()
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Retry %s/%s failed: %r", attempt, retries, exc)
+            if attempt < retries:
+                await asyncio.sleep(base_delay * attempt)
+    raise last_exc
+
+
+def init_db(reset_history: bool = False) -> None:
+    for old_file in ("pora_bot.db", "pora_bot.db-wal", "pora_bot.db-shm"):
+        p = Path(old_file)
+        if p.exists():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+    if reset_history:
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{DB_PATH}{suffix}")
+            if p.exists():
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+
+    conn = get_db_conn()
     cur = conn.cursor()
     cur.execute(
         """
@@ -145,6 +187,7 @@ def init_db() -> None:
         """
     )
     cur.execute("SELECT file_unique_id FROM audios")
+    seen_unique_ids.clear()
     for (uid,) in cur.fetchall():
         seen_unique_ids.add(uid)
     conn.commit()
@@ -162,10 +205,41 @@ async def cmd_start(message: Message) -> None:
     if not is_admin(message):
         return
     await message.answer(
-        "Tayyor! Kanalga (yoki shu yerga) Madina mushafi audiolarni tashlang.\n"
-        "Har bir Juz'ning 1–4-sahifalari tartiblanib, takrorsiz birlashtiriladi va kanalga yuboriladi.\n"
-        "Buyruqlar: /status <pora>, /clear <pora>"
+        "Toza ishga tushdi! Kanalga 100 ta audio ham birdan tashlashingiz mumkin.\n"
+        "Buyruqlar: /status <pora>, /clear <pora>, /queue, /reset"
     )
+
+
+@dp.message(Command("reset"))
+async def cmd_reset(message: Message) -> None:
+    if not is_admin(message):
+        return
+    async with db_lock:
+        conn = get_db_conn()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM audios;")
+        cur.execute("DELETE FROM published_juz;")
+        conn.commit()
+        conn.close()
+        seen_unique_ids.clear()
+    async with queue_lock:
+        queued_juz.clear()
+        while not merge_queue.empty():
+            try:
+                merge_queue.get_nowait()
+                merge_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+    await message.answer("Barcha tarix va navbat tozalandi.")
+
+
+@dp.message(Command("queue"))
+async def cmd_queue(message: Message) -> None:
+    if not is_admin(message):
+        return
+    async with queue_lock:
+        pending = sorted(queued_juz)
+    await message.answer(f"Navbatda: {pending if pending else 'bo‘sh'} (qolgan: {merge_queue.qsize()})")
 
 
 @dp.message(Command("status"))
@@ -178,7 +252,7 @@ async def cmd_status(message: Message) -> None:
         return
     juz = int(parts[1])
     async with db_lock:
-        conn = sqlite3.connect(DB_PATH)
+        conn = get_db_conn()
         cur = conn.cursor()
         cur.execute("SELECT part_num, title FROM audios WHERE juz=? ORDER BY part_num, id", (juz,))
         rows = cur.fetchall()
@@ -202,7 +276,7 @@ async def cmd_clear(message: Message) -> None:
     juz = int(parts[1])
     async with juz_locks[juz]:
         async with db_lock:
-            conn = sqlite3.connect(DB_PATH)
+            conn = get_db_conn()
             cur = conn.cursor()
             cur.execute("SELECT file_unique_id FROM audios WHERE juz=?", (juz,))
             uids = [r[0] for r in cur.fetchall()]
@@ -211,7 +285,18 @@ async def cmd_clear(message: Message) -> None:
             conn.close()
             for uid in uids:
                 seen_unique_ids.discard(uid)
+    async with queue_lock:
+        queued_juz.discard(juz)
     await message.answer(f"{juz}-pora navbati tozalandi.")
+
+
+async def enqueue_juz_merge(juz: int) -> None:
+    async with queue_lock:
+        if juz in queued_juz:
+            return
+        queued_juz.add(juz)
+        await merge_queue.put(juz)
+        logger.info("Enqueued juz=%s (queue_size=%s)", juz, merge_queue.qsize())
 
 
 async def process_audio(message: Message, from_channel: bool) -> None:
@@ -237,12 +322,13 @@ async def process_audio(message: Message, from_channel: bool) -> None:
     juz = parsed["juz"]
     part_num = parsed["part_in_juz"]
 
+    should_enqueue = False
     async with juz_locks[juz]:
         if file_unique_id in seen_unique_ids:
             return
 
         async with db_lock:
-            conn = sqlite3.connect(DB_PATH)
+            conn = get_db_conn()
             cur = conn.cursor()
             cur.execute(
                 """
@@ -253,30 +339,26 @@ async def process_audio(message: Message, from_channel: bool) -> None:
             )
             inserted = cur.rowcount > 0
             conn.commit()
+            seen_unique_ids.add(file_unique_id)
             if not inserted:
-                seen_unique_ids.add(file_unique_id)
                 conn.close()
                 return
 
-            seen_unique_ids.add(file_unique_id)
             cur.execute(
-                "SELECT id, part_num, file_id, title FROM audios WHERE juz=? ORDER BY part_num ASC, id ASC",
+                "SELECT part_num FROM audios WHERE juz=?",
                 (juz,),
             )
-            all_rows = cur.fetchall()
+            distinct_parts = {r[0] for r in cur.fetchall()}
             conn.close()
 
-        unique_by_part: dict[int, tuple[int, int, str, str]] = {}
-        for row in all_rows:
-            if row[1] not in unique_by_part:
-                unique_by_part[row[1]] = row
-
-        ordered_rows = [unique_by_part[k] for k in sorted(unique_by_part.keys())]
         if not from_channel:
-            await message.answer(f"{juz}-pora: {len(ordered_rows)}/4 qabul qilindi.")
+            await message.answer(f"{juz}-pora: {len(distinct_parts)}/4 qabul qilindi.")
 
-        if len(ordered_rows) >= 4:
-            await merge_and_post(juz, ordered_rows[:4])
+        if len(distinct_parts) >= 4:
+            should_enqueue = True
+
+    if should_enqueue:
+        await enqueue_juz_merge(juz)
 
 
 @dp.message(F.audio | F.document)
@@ -293,44 +375,70 @@ async def handle_channel_audio(message: Message) -> None:
     await process_audio(message, from_channel=True)
 
 
-async def merge_and_post(juz: int, rows: list[tuple[int, int, str, str]]) -> None:
+async def download_and_normalize(juz: int, idx: int, part_num: int, file_id: str, tmp: Path) -> Path:
+    raw_src = tmp / f"raw_{idx}_{part_num}.bin"
+    norm_src = tmp / f"norm_{idx}_{part_num}.mp3"
+
+    async with download_semaphore:
+        tg_file = await retry_async(lambda fid=file_id: bot.get_file(fid))
+        await retry_async(lambda tf=tg_file, dst=raw_src: bot.download(tf, destination=dst))
+
+    norm_cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(raw_src),
+        "-vn",
+        "-ar",
+        "32000",
+        "-ac",
+        "1",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "64k",
+        str(norm_src),
+    ]
+    proc = await asyncio.to_thread(
+        subprocess.run, norm_cmd, capture_output=True, text=True, timeout=180
+    )
+    if proc.returncode != 0 or not norm_src.exists():
+        raise RuntimeError(f"FFmpeg normalize failed: {proc.stderr[-500:]}")
+    return norm_src
+
+
+async def merge_and_post(juz: int) -> None:
+    async with juz_locks[juz]:
+        async with db_lock:
+            conn = get_db_conn()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, part_num, file_id, title FROM audios WHERE juz=? ORDER BY part_num ASC, id ASC",
+                (juz,),
+            )
+            all_rows = cur.fetchall()
+            conn.close()
+
+        unique_by_part: dict[int, tuple[int, int, str, str]] = {}
+        for row in all_rows:
+            if row[1] not in unique_by_part:
+                unique_by_part[row[1]] = row
+
+        ordered_rows = [unique_by_part[k] for k in sorted(unique_by_part.keys())]
+        if len(ordered_rows) < 4:
+            return
+        rows = ordered_rows[:4]
+
     logger.info("MERGE START juz=%s count=%s", juz, len(rows))
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            normalized_paths: list[Path] = []
 
-            for idx, (_, part_num, file_id, _) in enumerate(rows, start=1):
-                raw_src = tmp / f"raw_{idx}_{part_num}.bin"
-                norm_src = tmp / f"norm_{idx}_{part_num}.mp3"
-
-                logger.info("Downloading juz=%s part=%s", juz, part_num)
-                tg_file = await bot.get_file(file_id)
-                await bot.download_file(tg_file.file_path, destination=raw_src)
-
-                norm_cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(raw_src),
-                    "-vn",
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "2",
-                    "-c:a",
-                    "libmp3lame",
-                    "-q:a",
-                    "2",
-                    str(norm_src),
-                ]
-                norm_proc = subprocess.run(norm_cmd, capture_output=True, text=True)
-                if norm_proc.returncode != 0 or not norm_src.exists():
-                    msg = f"{juz}-pora normalizatsiya xatosi:\n{norm_proc.stderr[-500:]}"
-                    logger.error(msg)
-                    await notify_admin(msg)
-                    return
-                normalized_paths.append(norm_src)
+            tasks = [
+                download_and_normalize(juz, idx, part_num, file_id, tmp)
+                for idx, (_, part_num, file_id, _) in enumerate(rows, start=1)
+            ]
+            normalized_paths = await asyncio.gather(*tasks)
 
             list_file = tmp / "inputs.txt"
             list_file.write_text(
@@ -352,25 +460,27 @@ async def merge_and_post(juz: int, rows: list[tuple[int, int, str, str]]) -> Non
                 "copy",
                 str(out_path),
             ]
-            proc = subprocess.run(merge_cmd, capture_output=True, text=True)
+            proc = await asyncio.to_thread(
+                subprocess.run, merge_cmd, capture_output=True, text=True, timeout=180
+            )
             if proc.returncode != 0 or not out_path.exists():
-                msg = f"{juz}-pora birlashtirish xatosi:\n{proc.stderr[-500:]}"
-                logger.error(msg)
-                await notify_admin(msg)
-                return
+                raise RuntimeError(f"FFmpeg concat failed: {proc.stderr[-500:]}")
 
             pages_str = ", ".join(str(r[1]) for r in rows)
-            logger.info("Sending merged audio juz=%s to channel=%s", juz, CHANNEL_ID)
-            await bot.send_audio(
-                chat_id=CHANNEL_ID,
-                audio=FSInputFile(out_path),
-                title=f"{juz}-pora (1-4 bet)",
-                caption=f"{juz}-pora — dastlabki 4 sahifa birlashtirildi ({pages_str})",
+            await retry_async(
+                lambda: bot.send_audio(
+                    chat_id=CHANNEL_ID,
+                    audio=FSInputFile(out_path),
+                    title=f"{juz}-pora (1-4 bet)",
+                    caption=f"{juz}-pora — dastlabki 4 sahifa birlashtirildi ({pages_str})",
+                ),
+                retries=5,
+                base_delay=10.0,
             )
 
             selected_ids = [r[0] for r in rows]
             async with db_lock:
-                conn = sqlite3.connect(DB_PATH)
+                conn = get_db_conn()
                 cur = conn.cursor()
                 placeholders = ",".join("?" for _ in selected_ids)
                 cur.execute(f"SELECT file_unique_id FROM audios WHERE id IN ({placeholders})", selected_ids)
@@ -390,9 +500,22 @@ async def merge_and_post(juz: int, rows: list[tuple[int, int, str, str]]) -> Non
 
             await notify_admin(f"{juz}-pora (1-4 bet) kanalga yuborildi.")
     except Exception as exc:
-        msg = f"{juz}-pora merge_and_post kutilmagan xato: {exc}"
+        detail = str(exc).strip() or repr(exc)
+        msg = f"{juz}-pora merge_and_post kutilmagan xato: {detail}"
         logger.exception(msg)
         await notify_admin(msg)
+
+
+async def merge_worker() -> None:
+    while True:
+        juz = await merge_queue.get()
+        try:
+            await merge_and_post(juz)
+            await asyncio.sleep(2.5)
+        finally:
+            async with queue_lock:
+                queued_juz.discard(juz)
+            merge_queue.task_done()
 
 
 async def _health_check(request: web.Request) -> web.Response:
@@ -413,12 +536,14 @@ async def start_web_server() -> web.AppRunner:
 
 
 async def main() -> None:
-    init_db()
+    init_db(reset_history=RESET_ON_START)
     runner = await start_web_server()
+    worker_task = asyncio.create_task(merge_worker())
     try:
-        logger.info("Polling started...")
+        logger.info("Polling started (clean_start=%s)...", RESET_ON_START)
         await dp.start_polling(bot)
     finally:
+        worker_task.cancel()
         await runner.cleanup()
 
 
