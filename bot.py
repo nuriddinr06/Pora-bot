@@ -36,7 +36,8 @@ queue: asyncio.Queue[int] = asyncio.Queue()
 
 def db() -> sqlite3.Connection:
     c = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    c.execute("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=30000;")
+    c.execute("PRAGMA journal_mode=WAL;")
+    c.execute("PRAGMA busy_timeout=30000;")
     return c
 
 def init_db() -> None:
