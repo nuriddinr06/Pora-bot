@@ -16,8 +16,6 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
 
-from config import load_settings
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -27,17 +25,25 @@ logger = logging.getLogger("pora-bot-v2-ai")
 # =====================================================================
 # KONFIGURATSIYA
 # =====================================================================
-settings = load_settings(fallback_channel_id=-1005926489403)
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
-BOT_TOKEN = settings.bot_token
-TARGET_CHANNEL_ID = settings.target_channel_id
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+TARGET_CHANNEL_ID = _env_int("TARGET_CHANNEL_ID", -1005926489403)
 ADMIN_IDS = {
     int(x.strip())
     for x in os.environ.get("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 }
 
-GEMINI_API_KEY = settings.gemini_api_key
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
 DB_PATH = Path(os.environ.get("DB_PATH", "/tmp/pora_bot.db"))
@@ -45,10 +51,10 @@ WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/pora_work"))
 READY_DIR = WORK_DIR / "ready_juz"
 PARTS_DIR = WORK_DIR / "parts"
 RESET_ON_START = os.environ.get("RESET_ON_START", "0") == "1"
-START_NEXT_JUZ = int(os.environ.get("START_NEXT_JUZ", "16"))
+START_NEXT_JUZ = _env_int("START_NEXT_JUZ", 16)
 
 AUDIO_BITRATE = os.environ.get("AUDIO_BITRATE", "64k")
-DOWNLOAD_CONCURRENCY = int(os.environ.get("DOWNLOAD_CONCURRENCY", "4"))
+DOWNLOAD_CONCURRENCY = _env_int("DOWNLOAD_CONCURRENCY", 4)
 
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 READY_DIR.mkdir(parents=True, exist_ok=True)
@@ -61,7 +67,6 @@ db_lock = asyncio.Lock()
 publish_lock = asyncio.Lock()
 merge_queue: asyncio.Queue[int] = asyncio.Queue()
 
-# Har bir admin uchun qisqa suhbat tarixi (oxirgi 10 ta xabar)
 chat_history: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=10))
 
 
@@ -100,7 +105,7 @@ def init_db() -> None:
                 juz INTEGER PRIMARY KEY,
                 file_path TEXT NOT NULL,
                 caption TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'ready', -- 'ready' | 'sent' | 'error'
+                status TEXT NOT NULL DEFAULT 'ready',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """
@@ -143,7 +148,6 @@ def set_next_juz(juz: int) -> None:
 
 
 def build_bot_context_snapshot() -> str:
-    """AI javob berishi uchun bazadagi real jarayon holatini yig'adi."""
     conn = get_db()
     try:
         next_juz = get_next_juz()
@@ -648,7 +652,6 @@ async def handle_audio(message: Message) -> None:
 
 @router.message(F.text & ~F.command)
 async def handle_ai_chat(message: Message) -> None:
-    """Buyruq bo'lmagan matnli savollarga bevosita AI javob beradi."""
     user_id = message.from_user.id if message.from_user else 0
     if not is_admin(user_id):
         return
@@ -664,6 +667,9 @@ async def handle_ai_chat(message: Message) -> None:
 # MAIN
 # =====================================================================
 async def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN topilmadi")
+
     init_db()
     session = AiohttpSession(timeout=300)
     bot = Bot(token=BOT_TOKEN, session=session, parse_mode=ParseMode.HTML)
