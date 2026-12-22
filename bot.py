@@ -10,6 +10,7 @@ from typing import Optional
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
@@ -407,7 +408,11 @@ async def main() -> None:
         raise RuntimeError("BOT_TOKEN topilmadi")
     init_db()
     session = AiohttpSession(timeout=300)
-    bot = Bot(token=BOT_TOKEN, session=session, parse_mode=ParseMode.HTML)
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
     dp = Dispatcher()
     dp.include_router(router)
     worker = asyncio.create_task(merge_worker(bot))
