@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: Pora-bot-2
+    runtime: docker
+    autoDeploy: true
+    envVars:
+      - key: TARGET_CHANNEL_ID
+        value: "-1005926489403"
+      - key: BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
