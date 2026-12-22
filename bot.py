@@ -20,7 +20,6 @@ DB_PATH = os.getenv("DB_PATH", "pora_bot.db")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Xotiradagi tezkor deduplikatsiya set'i va Juz bo'yicha locklar
 seen_unique_ids: set[str] = set()
 juz_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 db_lock = asyncio.Lock()
@@ -34,13 +33,21 @@ def parse_mushaf_page(text: str) -> dict | None:
     if not text:
         return None
 
-    # 1) Madina mushafi formati: "2 - Page (1 - Juz)"
-    m = re.search(r"(?<!\d)(\d{1,3})\s*-\s*Page", text, re.IGNORECASE)
+    # 1) Madina mushafi: "1 - Page (1 - Juz)" / "Page 2, Juz 1"
+    m = re.search(
+        r"(?:(?<!\d)(\d{1,3})\s*-\s*Page|Page\s*[-_:]?\s*(\d{1,3}))",
+        text,
+        re.IGNORECASE,
+    )
     if m:
-        page = int(m.group(1))
-        juz_match = re.search(r"\(\s*(\d{1,2})\s*-\s*Juz\s*\)", text, re.IGNORECASE)
+        page = int(m.group(1) or m.group(2))
+        juz_match = re.search(
+            r"(?:\(\s*(\d{1,2})\s*-\s*Juz\s*\)|Juz\s*[-_:]?\s*(\d{1,2}))",
+            text,
+            re.IGNORECASE,
+        )
         if juz_match:
-            juz = int(juz_match.group(1))
+            juz = int(juz_match.group(1) or juz_match.group(2))
         else:
             juz = 1 if page <= 21 else ((page - 2) // 20) + 1
 
@@ -49,16 +56,14 @@ def parse_mushaf_page(text: str) -> dict | None:
 
         start_page = get_juz_start_page(juz)
         part_in_juz = page - start_page + 1
-        is_first_4_pages = 1 <= part_in_juz <= 4
         return {
             "page": page,
             "juz": juz,
             "part_in_juz": part_in_juz,
-            "is_first_4_pages": is_first_4_pages,
-            "label": f"{page}-bet ({juz}-pora)",
+            "is_first_4_pages": 1 <= part_in_juz <= 4,
         }
 
-    # 2) Zaxira format: "1-pora 1-qism" / "juz 2 part 3"
+    # 2) Zaxira format: "1-pora 1-qism"
     juz_match = re.search(r"(?:pora|juz|p)\s*[-_:]?\s*(\d{1,2})", text, re.IGNORECASE)
     if not juz_match:
         return None
@@ -70,14 +75,42 @@ def parse_mushaf_page(text: str) -> dict | None:
     part_num = int(part_match.group(1)) if part_match else 999
     start_page = get_juz_start_page(juz)
     page = start_page + part_num - 1 if part_num != 999 else start_page
-    is_first_4_pages = 1 <= part_num <= 4
     return {
         "page": page,
         "juz": juz,
         "part_in_juz": part_num,
-        "is_first_4_pages": is_first_4_pages,
-        "label": f"{juz}-pora {part_num}-qism",
+        "is_first_4_pages": 1 <= part_num <= 4,
     }
+
+
+def extract_audio_meta(message: Message) -> tuple[str | None, str | None, str]:
+    if message.audio:
+        audio = message.audio
+        parts = [
+            audio.file_name or "",
+            audio.title or "",
+            audio.performer or "",
+            message.caption or "",
+        ]
+        return audio.file_id, audio.file_unique_id, " ".join(p for p in parts if p).strip()
+
+    if message.document:
+        doc = message.document
+        mime = (doc.mime_type or "").lower()
+        name = (doc.file_name or "").lower()
+        if mime.startswith("audio/") or name.endswith((".mp3", ".m4a", ".ogg", ".wav", ".opus")):
+            parts = [doc.file_name or "", message.caption or ""]
+            return doc.file_id, doc.file_unique_id, " ".join(p for p in parts if p).strip()
+
+    return None, None, ""
+
+
+async def notify_admin(text: str) -> None:
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID, text)
+        except Exception:
+            pass
 
 
 def init_db() -> None:
@@ -121,8 +154,8 @@ async def cmd_start(message: Message) -> None:
     if not is_admin(message):
         return
     await message.answer(
-        "Tayyor! Madina mushafi fayllarini (masalan `2 - Page (1 - Juz)`) yuboring.\n"
-        "Har bir poraning dastlabki 4 sahifasi tartiblanib, takrorsiz birlashtiriladi.\n"
+        "Tayyor! Kanalga (yoki shu yerga) Madina mushafi audiolarni tashlang.\n"
+        "Har bir Juz'ning 1–4-sahifalari tartiblanib, takrorsiz birlashtiriladi va kanalga yuboriladi.\n"
         "Buyruqlar: /status <pora>, /clear <pora>"
     )
 
@@ -173,36 +206,21 @@ async def cmd_clear(message: Message) -> None:
     await message.answer(f"{juz}-pora navbati tozalandi.")
 
 
-@dp.message(F.audio | F.document)
-async def handle_audio(message: Message) -> None:
-    if not is_admin(message):
-        return
-
-    file_id = None
-    file_unique_id = None
-    title = ""
-
-    if message.audio:
-        file_id = message.audio.file_id
-        file_unique_id = message.audio.file_unique_id
-        title = message.audio.file_name or message.audio.title or ""
-    elif message.document and (
-        (message.document.mime_type or "").startswith("audio/")
-        or (message.document.file_name or "").lower().endswith((".mp3", ".m4a", ".ogg", ".wav", ".opus"))
-    ):
-        file_id = message.document.file_id
-        file_unique_id = message.document.file_unique_id
-        title = message.document.file_name or ""
-
+async def process_audio(message: Message, from_channel: bool) -> None:
+    file_id, file_unique_id, combined_text = extract_audio_meta(message)
     if not file_id or not file_unique_id:
         return
 
-    combined_text = f"{title} {message.caption or ''}".strip()
+    lower_text = combined_text.lower()
+    if "birlashtirildi" in lower_text or "(1-4 bet)" in lower_text:
+        return
+
     parsed = parse_mushaf_page(combined_text)
     if not parsed:
-        await message.answer(
-            "Sahifa/Pora aniqlanmadi. Masalan `2 - Page (1 - Juz)` yoki `1-pora 1-qism` ko'rinishida yuboring."
-        )
+        if not from_channel:
+            await message.answer(
+                "Sahifa/Pora aniqlanmadi. Masalan `2 - Page (1 - Juz)` ko'rinishida yuboring."
+            )
         return
 
     if not parsed["is_first_4_pages"]:
@@ -223,49 +241,51 @@ async def handle_audio(message: Message) -> None:
                 INSERT OR IGNORE INTO audios (juz, part_num, file_id, file_unique_id, title)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (juz, part_num, file_id, file_unique_id, title),
+                (juz, part_num, file_id, file_unique_id, combined_text[:200]),
             )
             inserted = cur.rowcount > 0
             conn.commit()
-
             if not inserted:
                 seen_unique_ids.add(file_unique_id)
                 conn.close()
                 return
 
             seen_unique_ids.add(file_unique_id)
-
-            # Bir xil juz + part_num dublikat bo'lsa, eng birinchisini qoldiramiz
             cur.execute(
-                """
-                SELECT id, part_num, file_id, title
-                FROM audios
-                WHERE juz=?
-                ORDER BY part_num ASC, id ASC
-                """,
+                "SELECT id, part_num, file_id, title FROM audios WHERE juz=? ORDER BY part_num ASC, id ASC",
                 (juz,),
             )
             all_rows = cur.fetchall()
             conn.close()
 
-        # Unikal part_num bo'yicha tartiblangan ro'yxat
         unique_by_part: dict[int, tuple[int, int, str, str]] = {}
         for row in all_rows:
-            p_num = row[1]
-            if p_num not in unique_by_part:
-                unique_by_part[p_num] = row
+            if row[1] not in unique_by_part:
+                unique_by_part[row[1]] = row
 
         ordered_rows = [unique_by_part[k] for k in sorted(unique_by_part.keys())]
+        if not from_channel:
+            await message.answer(f"{juz}-pora: {len(ordered_rows)}/4 qabul qilindi.")
+
         if len(ordered_rows) >= 4:
-            selected = ordered_rows[:4]
-            await merge_and_post(message, juz, selected)
+            await merge_and_post(juz, ordered_rows[:4])
 
 
-async def merge_and_post(
-    message: Message,
-    juz: int,
-    rows: list[tuple[int, int, str, str]],
-) -> None:
+@dp.message(F.audio | F.document)
+async def handle_private_audio(message: Message) -> None:
+    if not is_admin(message):
+        return
+    await process_audio(message, from_channel=False)
+
+
+@dp.channel_post(F.audio | F.document)
+async def handle_channel_audio(message: Message) -> None:
+    if message.chat.id != CHANNEL_ID:
+        return
+    await process_audio(message, from_channel=True)
+
+
+async def merge_and_post(juz: int, rows: list[tuple[int, int, str, str]]) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         normalized_paths: list[Path] = []
@@ -293,7 +313,7 @@ async def merge_and_post(
             ]
             norm_proc = subprocess.run(norm_cmd, capture_output=True, text=True)
             if norm_proc.returncode != 0 or not norm_src.exists():
-                await message.answer(f"{juz}-pora normalizatsiya xatosi:\n{norm_proc.stderr[-400:]}")
+                await notify_admin(f"{juz}-pora normalizatsiya xatosi:\n{norm_proc.stderr[-400:]}")
                 return
             normalized_paths.append(norm_src)
 
@@ -319,7 +339,7 @@ async def merge_and_post(
         ]
         proc = subprocess.run(merge_cmd, capture_output=True, text=True)
         if proc.returncode != 0 or not out_path.exists():
-            await message.answer(f"FFmpeg birlashtirish xatosi:\n{proc.stderr[-400:]}")
+            await notify_admin(f"{juz}-pora birlashtirish xatosi:\n{proc.stderr[-400:]}")
             return
 
         pages_str = ", ".join(str(r[1]) for r in rows)
@@ -350,7 +370,7 @@ async def merge_and_post(
             for uid in uids:
                 seen_unique_ids.discard(uid)
 
-        await message.answer(f"{juz}-pora (1-4 bet) kanalga yuborildi.")
+        await notify_admin(f"{juz}-pora (1-4 bet) kanalga yuborildi.")
 
 
 async def _health_check(request: web.Request) -> web.Response:
