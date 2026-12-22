@@ -40,7 +40,6 @@ def init_db() -> None:
 
 
 def parse_juz_and_part(text: str) -> tuple[int, int] | None:
-    # Masalan: "1-pora 2-qism", "pora 1_3", "juz 12 part 4"
     juz_match = re.search(r"(?:pora|juz|p)\s*[-_:]?\s*(\d{1,2})", text, re.I)
     part_match = re.search(r"(?:qism|part|bet|page|ch)\s*[-_:]?\s*(\d+)", text, re.I)
     if not juz_match:
@@ -206,7 +205,6 @@ async def merge_and_post(message: Message, juz: int, rows: list[tuple[str, str]]
             caption=f"{juz}-pora (4 qism birlashtirildi)",
         )
 
-        # Birlashtirilgan 4 ta audioni bazadan o'chiramiz
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         cur.execute(
