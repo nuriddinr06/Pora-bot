@@ -8,7 +8,7 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from aiohttp import ClientTimeout, web
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
@@ -26,7 +26,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "6529215322"))
 DB_PATH = os.getenv("DB_PATH", "pora_bot_v2.db")
 RESET_ON_START = os.getenv("RESET_ON_START", "1") == "1"
 
-session = AiohttpSession(timeout=ClientTimeout(total=300, connect=30, sock_read=240))
+session = AiohttpSession(timeout=300)
 bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher()
 
