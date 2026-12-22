@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import sqlite3
@@ -11,6 +12,12 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger("pora-bot")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9033702894:AAEDBgSXyfJTUY3lLF1PRMujy7qtzqpwjX8")
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "-1005926489403"))
@@ -106,11 +113,12 @@ def extract_audio_meta(message: Message) -> tuple[str | None, str | None, str]:
 
 
 async def notify_admin(text: str) -> None:
+    logger.info("NOTIFY ADMIN: %s", text)
     if ADMIN_ID:
         try:
             await bot.send_message(ADMIN_ID, text)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Admin xabar yuborishda xato: %s", exc)
 
 
 def init_db() -> None:
@@ -286,91 +294,105 @@ async def handle_channel_audio(message: Message) -> None:
 
 
 async def merge_and_post(juz: int, rows: list[tuple[int, int, str, str]]) -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        normalized_paths: list[Path] = []
+    logger.info("MERGE START juz=%s count=%s", juz, len(rows))
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            normalized_paths: list[Path] = []
 
-        for idx, (_, part_num, file_id, _) in enumerate(rows, start=1):
-            raw_src = tmp / f"raw_{idx}_{part_num}.bin"
-            norm_src = tmp / f"norm_{idx}_{part_num}.mp3"
-            await bot.download(file_id, destination=raw_src)
+            for idx, (_, part_num, file_id, _) in enumerate(rows, start=1):
+                raw_src = tmp / f"raw_{idx}_{part_num}.bin"
+                norm_src = tmp / f"norm_{idx}_{part_num}.mp3"
 
-            norm_cmd = [
+                logger.info("Downloading juz=%s part=%s", juz, part_num)
+                tg_file = await bot.get_file(file_id)
+                await bot.download_file(tg_file.file_path, destination=raw_src)
+
+                norm_cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(raw_src),
+                    "-vn",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "2",
+                    str(norm_src),
+                ]
+                norm_proc = subprocess.run(norm_cmd, capture_output=True, text=True)
+                if norm_proc.returncode != 0 or not norm_src.exists():
+                    msg = f"{juz}-pora normalizatsiya xatosi:\n{norm_proc.stderr[-500:]}"
+                    logger.error(msg)
+                    await notify_admin(msg)
+                    return
+                normalized_paths.append(norm_src)
+
+            list_file = tmp / "inputs.txt"
+            list_file.write_text(
+                "\n".join(f"file '{p.as_posix()}'" for p in normalized_paths),
+                encoding="utf-8",
+            )
+
+            out_path = tmp / f"{juz}-pora_1-4_bet.mp3"
+            merge_cmd = [
                 "ffmpeg",
                 "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
                 "-i",
-                str(raw_src),
-                "-vn",
-                "-ar",
-                "44100",
-                "-ac",
-                "2",
+                str(list_file),
                 "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                str(norm_src),
+                "copy",
+                str(out_path),
             ]
-            norm_proc = subprocess.run(norm_cmd, capture_output=True, text=True)
-            if norm_proc.returncode != 0 or not norm_src.exists():
-                await notify_admin(f"{juz}-pora normalizatsiya xatosi:\n{norm_proc.stderr[-400:]}")
+            proc = subprocess.run(merge_cmd, capture_output=True, text=True)
+            if proc.returncode != 0 or not out_path.exists():
+                msg = f"{juz}-pora birlashtirish xatosi:\n{proc.stderr[-500:]}"
+                logger.error(msg)
+                await notify_admin(msg)
                 return
-            normalized_paths.append(norm_src)
 
-        list_file = tmp / "inputs.txt"
-        list_file.write_text(
-            "\n".join(f"file '{p.as_posix()}'" for p in normalized_paths),
-            encoding="utf-8",
-        )
-
-        out_path = tmp / f"{juz}-pora_1-4_bet.mp3"
-        merge_cmd = [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(list_file),
-            "-c:a",
-            "copy",
-            str(out_path),
-        ]
-        proc = subprocess.run(merge_cmd, capture_output=True, text=True)
-        if proc.returncode != 0 or not out_path.exists():
-            await notify_admin(f"{juz}-pora birlashtirish xatosi:\n{proc.stderr[-400:]}")
-            return
-
-        pages_str = ", ".join(str(r[1]) for r in rows)
-        await bot.send_audio(
-            chat_id=CHANNEL_ID,
-            audio=FSInputFile(out_path),
-            title=f"{juz}-pora (1-4 bet)",
-            caption=f"{juz}-pora — dastlabki 4 sahifa birlashtirildi ({pages_str})",
-        )
-
-        selected_ids = [r[0] for r in rows]
-        async with db_lock:
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            placeholders = ",".join("?" for _ in selected_ids)
-            cur.execute(f"SELECT file_unique_id FROM audios WHERE id IN ({placeholders})", selected_ids)
-            uids = [r[0] for r in cur.fetchall()]
-            cur.execute(f"DELETE FROM audios WHERE id IN ({placeholders})", selected_ids)
-            cur.execute(
-                """
-                INSERT INTO published_juz (juz, merged_count) VALUES (?, 1)
-                ON CONFLICT(juz) DO UPDATE SET merged_count = merged_count + 1
-                """,
-                (juz,),
+            pages_str = ", ".join(str(r[1]) for r in rows)
+            logger.info("Sending merged audio juz=%s to channel=%s", juz, CHANNEL_ID)
+            await bot.send_audio(
+                chat_id=CHANNEL_ID,
+                audio=FSInputFile(out_path),
+                title=f"{juz}-pora (1-4 bet)",
+                caption=f"{juz}-pora — dastlabki 4 sahifa birlashtirildi ({pages_str})",
             )
-            conn.commit()
-            conn.close()
-            for uid in uids:
-                seen_unique_ids.discard(uid)
 
-        await notify_admin(f"{juz}-pora (1-4 bet) kanalga yuborildi.")
+            selected_ids = [r[0] for r in rows]
+            async with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                cur = conn.cursor()
+                placeholders = ",".join("?" for _ in selected_ids)
+                cur.execute(f"SELECT file_unique_id FROM audios WHERE id IN ({placeholders})", selected_ids)
+                uids = [r[0] for r in cur.fetchall()]
+                cur.execute(f"DELETE FROM audios WHERE id IN ({placeholders})", selected_ids)
+                cur.execute(
+                    """
+                    INSERT INTO published_juz (juz, merged_count) VALUES (?, 1)
+                    ON CONFLICT(juz) DO UPDATE SET merged_count = merged_count + 1
+                    """,
+                    (juz,),
+                )
+                conn.commit()
+                conn.close()
+                for uid in uids:
+                    seen_unique_ids.discard(uid)
+
+            await notify_admin(f"{juz}-pora (1-4 bet) kanalga yuborildi.")
+    except Exception as exc:
+        msg = f"{juz}-pora merge_and_post kutilmagan xato: {exc}"
+        logger.exception(msg)
+        await notify_admin(msg)
 
 
 async def _health_check(request: web.Request) -> web.Response:
@@ -394,6 +416,7 @@ async def main() -> None:
     init_db()
     runner = await start_web_server()
     try:
+        logger.info("Polling started...")
         await dp.start_polling(bot)
     finally:
         await runner.cleanup()
