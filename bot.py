@@ -13,7 +13,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
 
@@ -417,11 +417,19 @@ async def main() -> None:
     dp.include_router(router)
     worker = asyncio.create_task(merge_worker(bot))
     await flush_ready(bot)
-    try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-    finally:
-        worker.cancel()
-        await session.close()
+
+    await bot.delete_webhook(drop_pending_updates=True)
+
+    for attempt in range(1, 21):
+        try:
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+            break
+        except TelegramConflictError:
+            wait_s = min(30, 3 * attempt)
+            logger.warning("Conflict detected (attempt %s/20), waiting %ss...", attempt, wait_s)
+            await asyncio.sleep(wait_s)
+    worker.cancel()
+    await session.close()
 
 
 if __name__ == "__main__":
