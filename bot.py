@@ -17,7 +17,7 @@ def env_int(k: str, d: int) -> int:
     v = os.environ.get(k, "").strip()
     return int(v) if v.lstrip("-").isdigit() else d
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9033702894:AAF8-U0G2I_nqtx7UQa1LUduE4xV9eHqrRg").strip()
 CHANNEL_ID = env_int("TARGET_CHANNEL_ID", -1005926489403)
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -100,7 +100,8 @@ async def send_retry(bot: Bot, path: Path, caption: str, title: str) -> None:
         except TelegramRetryAfter as e:
             await asyncio.sleep(int(e.retry_after) + 2)
         except Exception:
-            if a == 5: raise
+            if a == 5:
+                raise
             await asyncio.sleep(min(30, 2**a))
 
 async def flush(bot: Bot) -> None:
@@ -113,13 +114,17 @@ async def flush(bot: Bot) -> None:
                     row = c.execute("SELECT file_path, caption, status FROM merged_juz WHERE juz=?", (nj,)).fetchone()
                 finally:
                     c.close()
-            if not row: break
+            if not row:
+                break
             fp, cap, st = row
             if st == "sent":
-                set_next(nj + 1); continue
-            if st != "ready": break
+                set_next(nj + 1)
+                continue
+            if st != "ready":
+                break
             p = Path(fp)
-            if not p.exists(): break
+            if not p.exists():
+                break
             await send_retry(bot, p, cap, f"{nj}-pora")
             async with db_lock:
                 c = db()
@@ -141,7 +146,8 @@ async def worker(bot: Bot) -> None:
                     rows = c.execute("SELECT file_id FROM segments WHERE juz=? ORDER BY part_index, id", (juz,)).fetchall()
                 finally:
                     c.close()
-            if not rows: continue
+            if not rows:
+                continue
             pdir = PARTS / f"juz_{juz:02d}"
             pdir.mkdir(parents=True, exist_ok=True)
             files = []
@@ -164,7 +170,8 @@ async def worker(bot: Bot) -> None:
                     c.commit()
                 finally:
                     c.close()
-            for f in files: f.unlink(missing_ok=True)
+            for f in files:
+                f.unlink(missing_ok=True)
             await flush(bot)
         except Exception as e:
             log.exception("merge %s failed: %s", juz, e)
@@ -183,13 +190,15 @@ async def worker(bot: Bot) -> None:
             queue.task_done()
 
 async def ask_gemini(q: str) -> str:
-    if not GEMINI_KEY: return "GEMINI_API_KEY yo'q."
+    if not GEMINI_KEY:
+        return "GEMINI_API_KEY yo'q."
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
     payload = {"contents": [{"parts": [{"text": q}]}], "generationConfig": {"maxOutputTokens": 600}}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40)) as s:
         async with s.post(url, json=payload) as r:
             d = await r.json()
-            if r.status != 200: return f"AI xato: {r.status}"
+            if r.status != 200:
+                return f"AI xato: {r.status}"
     parts = ((d.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
     return "\n".join(p.get("text", "") for p in parts if p.get("text")).strip() or "Bo'sh javob."
 
@@ -199,7 +208,8 @@ def is_admin(uid: Optional[int]) -> bool:
 
 @router.message(Command("status"))
 async def cmd_status(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None): return
+    if not is_admin(m.from_user.id if m.from_user else None):
+        return
     c = db()
     try:
         nj = get_next()
@@ -210,7 +220,8 @@ async def cmd_status(m: Message) -> None:
 
 @router.message(Command("set_next"))
 async def cmd_set_next(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None): return
+    if not is_admin(m.from_user.id if m.from_user else None):
+        return
     p = (m.text or "").split()
     if len(p) == 2 and p[1].isdigit():
         set_next(int(p[1]))
@@ -219,7 +230,8 @@ async def cmd_set_next(m: Message) -> None:
 
 @router.message(Command("merge"))
 async def cmd_merge(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None): return
+    if not is_admin(m.from_user.id if m.from_user else None):
+        return
     p = (m.text or "").split()
     if len(p) == 2 and p[1].isdigit():
         await queue.put(int(p[1]))
@@ -227,18 +239,23 @@ async def cmd_merge(m: Message) -> None:
 
 @router.message(Command("ask"))
 async def cmd_ask(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None): return
+    if not is_admin(m.from_user.id if m.from_user else None):
+        return
     q = (m.text or "").partition(" ")[2].strip()
-    if q: await m.answer((await ask_gemini(q))[:3800])
+    if q:
+        await m.answer((await ask_gemini(q))[:3800])
 
 @router.message(F.audio | F.document)
 async def on_audio(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None): return
+    if not is_admin(m.from_user.id if m.from_user else None):
+        return
     a = m.audio or m.document
-    if not a: return
+    if not a:
+        return
     txt = f"{m.caption or ''} {getattr(a, 'file_name', '') or ''}"
     mt = re.search(r"\b([1-9]|[12][0-9]|30)\s*[-–]?\s*(?:pora|juz)", txt, re.I)
-    if not mt: return
+    if not mt:
+        return
     juz = int(mt.group(1))
     async with db_lock:
         c = db()
@@ -251,7 +268,8 @@ async def on_audio(m: Message) -> None:
             c.close()
 
 async def main() -> None:
-    if not BOT_TOKEN: raise RuntimeError("BOT_TOKEN yo'q")
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN yo'q")
     init_db()
     session = AiohttpSession(timeout=300)
     bot = Bot(token=BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
