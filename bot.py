@@ -6,7 +6,6 @@ import sqlite3
 import tempfile
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Optional
 
 import aiohttp
 from aiohttp import web
@@ -404,6 +403,16 @@ def is_admin(message: Message) -> bool:
     return bool(uid and (not ADMIN_IDS or uid in ADMIN_IDS))
 
 
+def extract_juz_number(text: str) -> int | None:
+    match = re.search(r"\b([1-9]|[12][0-9]|30)\s*[-–]?\s*(?:pora|juz)\b", text, re.I)
+    if match:
+        return int(match.group(1))
+    match_rev = re.search(r"\b(?:pora|juz)\s*[-–]?\s*([1-9]|[12][0-9]|30)\b", text, re.I)
+    if match_rev:
+        return int(match_rev.group(1))
+    return None
+
+
 @router.message(Command("status"))
 async def cmd_status(message: Message) -> None:
     if not is_admin(message):
@@ -431,6 +440,26 @@ async def cmd_status(message: Message) -> None:
             )
     finally:
         conn.close()
+
+
+@router.message(Command("queue"))
+async def cmd_queue(message: Message) -> None:
+    if not is_admin(message):
+        return
+    conn = get_db()
+    try:
+        segs = [f"{j}:{c}" for j, c in conn.execute("SELECT juz, COUNT(*) FROM segments GROUP BY juz ORDER BY juz")]
+        merged = [
+            f"{j}:{s}"
+            for j, s in conn.execute("SELECT juz, status FROM merged_juz ORDER BY juz")
+        ]
+    finally:
+        conn.close()
+    await message.answer(
+        f"queue=<code>{merge_queue.qsize()}</code>\n"
+        f"segs: <code>{', '.join(segs) if segs else 'none'}</code>\n"
+        f"merged: <code>{', '.join(merged) if merged else 'none'}</code>"
+    )
 
 
 @router.message(Command("set_next"))
@@ -475,11 +504,15 @@ async def handle_audio(message: Message) -> None:
     audio = message.audio or message.document
     if not audio:
         return
-    text = f"{message.caption or ''} {getattr(audio, 'file_name', '') or ''}"
-    match = re.search(r"\b([1-9]|[12][0-9]|30)\s*[-–]?\s*(?:pora|juz)", text, re.I)
-    if not match:
+    title = getattr(audio, "title", "") or ""
+    performer = getattr(audio, "performer", "") or ""
+    file_name = getattr(audio, "file_name", "") or ""
+    text = f"{message.caption or ''} {title} {performer} {file_name}".strip()
+
+    juz = extract_juz_number(text)
+    if not juz:
         return
-    juz = int(match.group(1))
+
     async with db_lock:
         conn = get_db()
         try:
@@ -495,8 +528,10 @@ async def handle_audio(message: Message) -> None:
                 (juz, idx, audio.file_id, getattr(audio, "file_unique_id", None), text[:200]),
             )
             conn.commit()
+            seg_count = conn.execute("SELECT COUNT(*) FROM segments WHERE juz=?", (juz,)).fetchone()[0]
         finally:
             conn.close()
+    logger.info("Saved segment juz=%s total_segs=%s meta=%s", juz, seg_count, text[:80])
 
 
 async def start_health_server() -> web.AppRunner:
