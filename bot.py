@@ -1,288 +1,560 @@
-import asyncio, logging, os, re, sqlite3, tempfile
+import asyncio
+import logging
+import os
+import re
+import sqlite3
+import tempfile
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
+
 import aiohttp
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter, TelegramUnauthorizedError
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-log = logging.getLogger("pora-bot")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger("pora-bot")
 
-def env_int(k: str, d: int) -> int:
-    v = os.environ.get(k, "").strip()
-    return int(v) if v.lstrip("-").isdigit() else d
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9033702894:AAF8-U0G2I_nqtx7UQa1LUduE4xV9eHqrRg").strip()
-CHANNEL_ID = env_int("TARGET_CHANNEL_ID", -1005926489403)
-ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+def env_str(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def env_int(name: str, default: int) -> int:
+    raw = env_str(name, "")
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+BOT_TOKEN = env_str("BOT_TOKEN", "")
+TARGET_CHANNEL_ID = env_int("TARGET_CHANNEL_ID", -1005926489403)
+ADMIN_IDS = {
+    int(x.strip())
+    for x in env_str("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+GEMINI_API_KEY = env_str("GEMINI_API_KEY", "")
+GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-2.5-flash")
+
+DB_PATH = Path(env_str("DB_PATH", "/tmp/pora_bot.db"))
+WORK_DIR = Path(env_str("WORK_DIR", "/tmp/pora_work"))
+READY_DIR = WORK_DIR / "ready_juz"
+PARTS_DIR = WORK_DIR / "parts"
+
+RESET_ON_START = env_str("RESET_ON_START", "0") == "1"
 START_NEXT_JUZ = env_int("START_NEXT_JUZ", 16)
-BITRATE = os.environ.get("AUDIO_BITRATE", "64k")
+AUDIO_BITRATE = env_str("AUDIO_BITRATE", "64k")
+DOWNLOAD_CONCURRENCY = max(1, env_int("DOWNLOAD_CONCURRENCY", 4))
+PORT = env_int("PORT", 10000)
 
-WORK = Path(os.environ.get("WORK_DIR", "/tmp/pora_work"))
-READY, PARTS = WORK / "ready", WORK / "parts"
-DB_PATH = Path(os.environ.get("DB_PATH", "/tmp/pora_bot.db"))
-for d in (WORK, READY, PARTS):
-    d.mkdir(parents=True, exist_ok=True)
+for directory in (WORK_DIR, READY_DIR, PARTS_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
 
-db_lock, pub_lock = asyncio.Lock(), asyncio.Lock()
-queue: asyncio.Queue[int] = asyncio.Queue()
+db_lock = asyncio.Lock()
+publish_lock = asyncio.Lock()
+merge_queue: asyncio.Queue[int] = asyncio.Queue()
+chat_history: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=10))
 
-def db() -> sqlite3.Connection:
-    c = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    c.execute("PRAGMA journal_mode=WAL;")
-    c.execute("PRAGMA busy_timeout=30000;")
-    return c
+
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    return conn
+
 
 def init_db() -> None:
-    c = db()
+    conn = get_db()
     try:
-        c.executescript("""
+        if RESET_ON_START:
+            conn.executescript(
+                """
+                DROP TABLE IF EXISTS segments;
+                DROP TABLE IF EXISTS merged_juz;
+                DROP TABLE IF EXISTS publish_state;
+                """
+            )
+        conn.executescript(
+            """
             CREATE TABLE IF NOT EXISTS segments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, juz INT, part_index INT,
-                file_id TEXT, file_unique_id TEXT UNIQUE, title TEXT DEFAULT ''
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                juz INTEGER NOT NULL,
+                part_index INTEGER NOT NULL,
+                file_id TEXT NOT NULL,
+                file_unique_id TEXT UNIQUE,
+                title TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS merged_juz (
-                juz INT PRIMARY KEY, file_path TEXT, caption TEXT, status TEXT DEFAULT 'ready'
+                juz INTEGER PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                caption TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ready',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
-            CREATE TABLE IF NOT EXISTS publish_state (id INT PRIMARY KEY CHECK (id=1), next_juz INT);
-        """)
-        c.execute("INSERT OR IGNORE INTO publish_state VALUES (1, ?)", (START_NEXT_JUZ,))
-        c.commit()
+            CREATE TABLE IF NOT EXISTS publish_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                next_juz INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO publish_state (id, next_juz) VALUES (1, ?);",
+            (START_NEXT_JUZ,),
+        )
+        conn.commit()
     finally:
-        c.close()
+        conn.close()
 
-def get_next() -> int:
-    c = db()
+
+def get_next_juz() -> int:
+    conn = get_db()
     try:
-        r = c.execute("SELECT next_juz FROM publish_state WHERE id=1").fetchone()
-        return int(r[0]) if r else START_NEXT_JUZ
+        row = conn.execute("SELECT next_juz FROM publish_state WHERE id = 1").fetchone()
+        return int(row[0]) if row else START_NEXT_JUZ
     finally:
-        c.close()
+        conn.close()
 
-def set_next(juz: int) -> None:
-    c = db()
+
+def set_next_juz(juz: int) -> None:
+    conn = get_db()
     try:
-        c.execute("UPDATE publish_state SET next_juz=? WHERE id=1", (juz,))
-        c.commit()
+        conn.execute("UPDATE publish_state SET next_juz = ? WHERE id = 1", (juz,))
+        conn.commit()
     finally:
-        c.close()
+        conn.close()
 
-async def sh(*args: str) -> None:
-    p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    _, err = await p.communicate()
-    if p.returncode:
-        raise RuntimeError(err.decode(errors="ignore")[-300:])
 
-async def merge_files(inputs: list[Path], out: Path) -> None:
-    with tempfile.TemporaryDirectory(dir=WORK) as td:
-        t = Path(td)
-        norms = []
+def build_state_snapshot() -> str:
+    conn = get_db()
+    try:
+        next_juz = get_next_juz()
+        ready = [r[0] for r in conn.execute("SELECT juz FROM merged_juz WHERE status='ready' ORDER BY juz")]
+        sent = [r[0] for r in conn.execute("SELECT juz FROM merged_juz WHERE status='sent' ORDER BY juz")]
+        errs = [
+            f"{j}({e})"
+            for j, e in conn.execute("SELECT juz, caption FROM merged_juz WHERE status='error' ORDER BY juz")
+        ]
+        segs = [f"{j}:{c}" for j, c in conn.execute("SELECT juz, COUNT(*) FROM segments GROUP BY juz ORDER BY juz")]
+    finally:
+        conn.close()
+    return (
+        f"next_juz={next_juz}, queue={merge_queue.qsize()}, "
+        f"ready={ready}, sent={sent}, errors={errs or 'none'}, segs={segs or 'none'}"
+    )
+
+
+async def ask_ai(user_id: int, question: str) -> str:
+    if not GEMINI_API_KEY:
+        return "GEMINI_API_KEY kiritilmagan."
+    hist = chat_history[user_id]
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "system_instruction": {
+            "parts": [{"text": f"Qisqa va aniq o'zbekcha javob bering. REAL_STATE: {build_state_snapshot()}"}]
+        },
+        "contents": [
+            {"role": item["role"], "parts": [{"text": item["text"]}]} for item in hist
+        ]
+        + [{"role": "user", "parts": [{"text": question}]}],
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 900},
+    }
+    timeout = aiohttp.ClientTimeout(total=45)
+    async with aiohttp.ClientSession(timeout=timeout) as http:
+        async with http.post(url, json=payload) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                return f"AI xatosi ({resp.status}): {str(data.get('error', data))[:250]}"
+    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    answer = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip() or "Javob qaytmadi."
+    hist.append({"role": "user", "text": question})
+    hist.append({"role": "model", "text": answer})
+    return answer
+
+
+async def send_long(message: Message, text: str) -> None:
+    for i in range(0, len(text), 3800):
+        await message.answer(text[i : i + 3800])
+
+
+async def run_cmd(*args: str) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(stderr.decode(errors="ignore")[-400:])
+
+
+async def normalize_and_concat(inputs: list[Path], output_path: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=WORK_DIR) as tmp:
+        tmp_dir = Path(tmp)
+        norm_files: list[Path] = []
         for i, src in enumerate(inputs):
-            dst = t / f"n_{i:03d}.mp3"
-            await sh("ffmpeg", "-y", "-i", str(src), "-ac", "1", "-ar", "44100", "-b:a", BITRATE, "-f", "mp3", str(dst))
-            norms.append(dst)
-        lst = t / "list.txt"
-        lst.write_text("\n".join(f"file '{p.as_posix()}'" for p in norms), encoding="utf-8")
-        await sh("ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(out))
+            dst = tmp_dir / f"n_{i:04d}.mp3"
+            await run_cmd(
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(src),
+                "-ac",
+                "1",
+                "-ar",
+                "44100",
+                "-b:a",
+                AUDIO_BITRATE,
+                "-f",
+                "mp3",
+                str(dst),
+            )
+            norm_files.append(dst)
+        concat_list = tmp_dir / "concat.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in norm_files),
+            encoding="utf-8",
+        )
+        await run_cmd(
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c",
+            "copy",
+            str(output_path),
+        )
 
-async def send_retry(bot: Bot, path: Path, caption: str, title: str) -> None:
-    for a in range(1, 6):
+
+async def send_audio_retry(bot: Bot, file_path: Path, caption: str, title: str) -> None:
+    for attempt in range(1, 6):
         try:
-            await bot.send_audio(CHANNEL_ID, FSInputFile(path, filename=path.name), caption=caption, title=title, request_timeout=300)
+            await bot.send_audio(
+                chat_id=TARGET_CHANNEL_ID,
+                audio=FSInputFile(file_path, filename=file_path.name),
+                caption=caption,
+                title=title,
+                request_timeout=300,
+            )
             return
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(int(e.retry_after) + 2)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(int(exc.retry_after) + 2)
         except Exception:
-            if a == 5:
+            if attempt == 5:
                 raise
-            await asyncio.sleep(min(30, 2**a))
+            await asyncio.sleep(min(30, 2**attempt))
 
-async def flush(bot: Bot) -> None:
-    async with pub_lock:
+
+async def flush_ready(bot: Bot) -> None:
+    async with publish_lock:
         while True:
             async with db_lock:
-                c = db()
+                conn = get_db()
                 try:
-                    nj = get_next()
-                    row = c.execute("SELECT file_path, caption, status FROM merged_juz WHERE juz=?", (nj,)).fetchone()
+                    next_juz = get_next_juz()
+                    row = conn.execute(
+                        "SELECT file_path, caption, status FROM merged_juz WHERE juz=?",
+                        (next_juz,),
+                    ).fetchone()
                 finally:
-                    c.close()
+                    conn.close()
             if not row:
                 break
-            fp, cap, st = row
-            if st == "sent":
-                set_next(nj + 1)
+            path_str, caption, status = row
+            if status == "sent":
+                set_next_juz(next_juz + 1)
                 continue
-            if st != "ready":
+            if status != "ready":
                 break
-            p = Path(fp)
-            if not p.exists():
+            path = Path(path_str)
+            if not path.exists():
                 break
-            await send_retry(bot, p, cap, f"{nj}-pora")
+            await send_audio_retry(bot, path, caption, f"{next_juz}-pora")
             async with db_lock:
-                c = db()
+                conn = get_db()
                 try:
-                    c.execute("UPDATE merged_juz SET status='sent' WHERE juz=?", (nj,))
-                    c.execute("UPDATE publish_state SET next_juz=? WHERE id=1", (nj + 1,))
-                    c.commit()
+                    conn.execute(
+                        "UPDATE merged_juz SET status='sent', updated_at=CURRENT_TIMESTAMP WHERE juz=?",
+                        (next_juz,),
+                    )
+                    conn.execute(
+                        "UPDATE publish_state SET next_juz=? WHERE id=1",
+                        (next_juz + 1,),
+                    )
+                    conn.commit()
                 finally:
-                    c.close()
-            p.unlink(missing_ok=True)
+                    conn.close()
+            path.unlink(missing_ok=True)
 
-async def worker(bot: Bot) -> None:
-    while True:
-        juz = await queue.get()
+
+async def process_merge(bot: Bot, juz: int) -> None:
+    async with db_lock:
+        conn = get_db()
         try:
-            async with db_lock:
-                c = db()
-                try:
-                    rows = c.execute("SELECT file_id FROM segments WHERE juz=? ORDER BY part_index, id", (juz,)).fetchall()
-                finally:
-                    c.close()
-            if not rows:
-                continue
-            pdir = PARTS / f"juz_{juz:02d}"
-            pdir.mkdir(parents=True, exist_ok=True)
-            files = []
-            for i, (fid,) in enumerate(rows):
-                dst = pdir / f"p_{i:03d}.mp3"
-                tg = await bot.get_file(fid)
-                await bot.download_file(tg.file_path, destination=dst)
-                files.append(dst)
-            out = READY / f"juz_{juz:02d}.mp3"
-            await merge_files(files, out)
-            cap = f"{juz}-pora ({len(files)} qism)"
-            async with db_lock:
-                c = db()
-                try:
-                    c.execute("""
-                        INSERT INTO merged_juz VALUES (?, ?, ?, 'ready')
-                        ON CONFLICT(juz) DO UPDATE SET file_path=excluded.file_path, caption=excluded.caption,
-                        status=CASE WHEN merged_juz.status='sent' THEN 'sent' ELSE 'ready' END
-                    """, (juz, str(out), cap))
-                    c.commit()
-                finally:
-                    c.close()
-            for f in files:
-                f.unlink(missing_ok=True)
-            await flush(bot)
-        except Exception as e:
-            log.exception("merge %s failed: %s", juz, e)
-            async with db_lock:
-                c = db()
-                try:
-                    c.execute("""
-                        INSERT INTO merged_juz VALUES (?, '', ?, 'error')
-                        ON CONFLICT(juz) DO UPDATE SET caption=excluded.caption,
-                        status=CASE WHEN merged_juz.status='sent' THEN 'sent' ELSE 'error' END
-                    """, (juz, str(e)[:250]))
-                    c.commit()
-                finally:
-                    c.close()
+            rows = conn.execute(
+                "SELECT file_id FROM segments WHERE juz=? ORDER BY part_index, id",
+                (juz,),
+            ).fetchall()
         finally:
-            queue.task_done()
+            conn.close()
+    if not rows:
+        return
 
-async def ask_gemini(q: str) -> str:
-    if not GEMINI_KEY:
-        return "GEMINI_API_KEY yo'q."
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
-    payload = {"contents": [{"parts": [{"text": q}]}], "generationConfig": {"maxOutputTokens": 600}}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40)) as s:
-        async with s.post(url, json=payload) as r:
-            d = await r.json()
-            if r.status != 200:
-                return f"AI xato: {r.status}"
-    parts = ((d.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-    return "\n".join(p.get("text", "") for p in parts if p.get("text")).strip() or "Bo'sh javob."
+    sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+    parts_dir = PARTS_DIR / f"juz_{juz:02d}"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    async def download_part(idx: int, file_id: str) -> Path:
+        dest = parts_dir / f"part_{idx:03d}.mp3"
+        async with sem:
+            for attempt in range(1, 5):
+                try:
+                    tg_file = await bot.get_file(file_id)
+                    await bot.download_file(tg_file.file_path, destination=dest)
+                    return dest
+                except Exception:
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(2**attempt)
+        return dest
+
+    files = await asyncio.gather(*(download_part(i, fid) for i, (fid,) in enumerate(rows)))
+    out = READY_DIR / f"juz_{juz:02d}.mp3"
+    await normalize_and_concat(list(files), out)
+    caption = f"{juz}-pora (Madina Mushaf, {len(files)} ta qism)"
+
+    async with db_lock:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO merged_juz (juz, file_path, caption, status, updated_at)
+                VALUES (?, ?, ?, 'ready', CURRENT_TIMESTAMP)
+                ON CONFLICT(juz) DO UPDATE SET
+                    file_path=excluded.file_path,
+                    caption=excluded.caption,
+                    status=CASE WHEN merged_juz.status='sent' THEN 'sent' ELSE 'ready' END,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (juz, str(out), caption),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    for p in files:
+        p.unlink(missing_ok=True)
+    await flush_ready(bot)
+
+
+async def merge_worker(bot: Bot) -> None:
+    while True:
+        juz = await merge_queue.get()
+        try:
+            await process_merge(bot, juz)
+        except Exception as exc:
+            logger.exception("MERGE FAILED juz=%s: %s", juz, exc)
+            async with db_lock:
+                conn = get_db()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO merged_juz (juz, file_path, caption, status, updated_at)
+                        VALUES (?, '', ?, 'error', CURRENT_TIMESTAMP)
+                        ON CONFLICT(juz) DO UPDATE SET
+                            caption=excluded.caption,
+                            status=CASE WHEN merged_juz.status='sent' THEN 'sent' ELSE 'error' END,
+                            updated_at=CURRENT_TIMESTAMP
+                        """,
+                        (juz, str(exc)[:300]),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+        finally:
+            merge_queue.task_done()
+
 
 router = Router()
-def is_admin(uid: Optional[int]) -> bool:
+
+
+def is_admin(message: Message) -> bool:
+    uid = message.from_user.id if message.from_user else None
     return bool(uid and (not ADMIN_IDS or uid in ADMIN_IDS))
 
+
 @router.message(Command("status"))
-async def cmd_status(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None):
+async def cmd_status(message: Message) -> None:
+    if not is_admin(message):
         return
-    c = db()
+    parts = (message.text or "").split()
+    next_juz = get_next_juz()
+    conn = get_db()
     try:
-        nj = get_next()
-        ready = [str(r[0]) for r in c.execute("SELECT juz FROM merged_juz WHERE status='ready' ORDER BY juz")]
-        await m.answer(f"next=<code>{nj}</code> ready=<code>{','.join(ready) or '-'}</code> q=<code>{queue.qsize()}</code>")
+        if len(parts) >= 2 and parts[1].isdigit():
+            juz = int(parts[1])
+            seg_c = conn.execute("SELECT COUNT(*) FROM segments WHERE juz=?", (juz,)).fetchone()[0]
+            row = conn.execute("SELECT status FROM merged_juz WHERE juz=?", (juz,)).fetchone()
+            await message.answer(
+                f"<b>{juz}-pora:</b> seg={seg_c}, status=<code>{row[0] if row else 'none'}</code>, "
+                f"next=<code>{next_juz}</code>"
+            )
+        else:
+            ready = [
+                str(r[0])
+                for r in conn.execute("SELECT juz FROM merged_juz WHERE status='ready' ORDER BY juz")
+            ] or ["yo'q"]
+            await message.answer(
+                f"next=<code>{next_juz}</code>, ready=<code>{', '.join(ready)}</code>, "
+                f"queue=<code>{merge_queue.qsize()}</code>"
+            )
     finally:
-        c.close()
+        conn.close()
+
 
 @router.message(Command("set_next"))
-async def cmd_set_next(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None):
+async def cmd_set_next(message: Message) -> None:
+    if not is_admin(message):
         return
-    p = (m.text or "").split()
-    if len(p) == 2 and p[1].isdigit():
-        set_next(int(p[1]))
-        await m.answer(f"next=<code>{p[1]}</code>")
-        await flush(m.bot)
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("<code>/set_next 16</code>")
+        return
+    set_next_juz(int(parts[1]))
+    await message.answer(f"next_juz = <code>{parts[1]}</code>")
+    if message.bot:
+        await flush_ready(message.bot)
+
 
 @router.message(Command("merge"))
-async def cmd_merge(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None):
+async def cmd_merge(message: Message) -> None:
+    if not is_admin(message):
         return
-    p = (m.text or "").split()
-    if len(p) == 2 and p[1].isdigit():
-        await queue.put(int(p[1]))
-        await m.answer(f"{p[1]}-pora navbatda.")
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("<code>/merge 16</code>")
+        return
+    await merge_queue.put(int(parts[1]))
+    await message.answer(f"<code>{parts[1]}</code>-pora navbatga qo'shildi.")
+
 
 @router.message(Command("ask"))
-async def cmd_ask(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None):
+async def cmd_ask(message: Message) -> None:
+    if not is_admin(message) or not message.from_user:
         return
-    q = (m.text or "").partition(" ")[2].strip()
-    if q:
-        await m.answer((await ask_gemini(q))[:3800])
+    question = (message.text or "").partition(" ")[2].strip()
+    if question:
+        await send_long(message, await ask_ai(message.from_user.id, question))
+
 
 @router.message(F.audio | F.document)
-async def on_audio(m: Message) -> None:
-    if not is_admin(m.from_user.id if m.from_user else None):
+async def handle_audio(message: Message) -> None:
+    if not is_admin(message):
         return
-    a = m.audio or m.document
-    if not a:
+    audio = message.audio or message.document
+    if not audio:
         return
-    txt = f"{m.caption or ''} {getattr(a, 'file_name', '') or ''}"
-    mt = re.search(r"\b([1-9]|[12][0-9]|30)\s*[-–]?\s*(?:pora|juz)", txt, re.I)
-    if not mt:
+    text = f"{message.caption or ''} {getattr(audio, 'file_name', '') or ''}"
+    match = re.search(r"\b([1-9]|[12][0-9]|30)\s*[-–]?\s*(?:pora|juz)", text, re.I)
+    if not match:
         return
-    juz = int(mt.group(1))
+    juz = int(match.group(1))
     async with db_lock:
-        c = db()
+        conn = get_db()
         try:
-            idx = c.execute("SELECT COALESCE(MAX(part_index),0) FROM segments WHERE juz=?", (juz,)).fetchone()[0] + 1
-            c.execute("INSERT OR IGNORE INTO segments(juz,part_index,file_id,file_unique_id,title) VALUES(?,?,?,?,?)",
-                      (juz, idx, a.file_id, getattr(a, "file_unique_id", None), txt[:200]))
-            c.commit()
+            idx = (
+                conn.execute("SELECT COALESCE(MAX(part_index), 0) FROM segments WHERE juz=?", (juz,)).fetchone()[0]
+                + 1
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO segments (juz, part_index, file_id, file_unique_id, title)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (juz, idx, audio.file_id, getattr(audio, "file_unique_id", None), text[:200]),
+            )
+            conn.commit()
         finally:
-            c.close()
+            conn.close()
+
+
+async def start_health_server() -> web.AppRunner:
+    app = web.Application()
+
+    async def health(_: web.Request) -> web.Response:
+        return web.Response(text="ok")
+
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info("Health server listening on 0.0.0.0:%s", PORT)
+    return runner
+
 
 async def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN yo'q")
+        raise RuntimeError("BOT_TOKEN muhit o'zgaruvchisi topilmadi.")
     init_db()
+
+    runner = await start_health_server()
     session = AiohttpSession(timeout=300)
-    bot = Bot(token=BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
     dp = Dispatcher()
     dp.include_router(router)
-    t = asyncio.create_task(worker(bot))
-    await bot.delete_webhook(drop_pending_updates=True)
-    await flush(bot)
+    worker_task = asyncio.create_task(merge_worker(bot))
+
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+        except TelegramUnauthorizedError:
+            logger.error("BOT_TOKEN noto'g'ri yoki bekor qilingan (@BotFather'dan yangilang).")
+            raise
+
+        await flush_ready(bot)
+
+        for attempt in range(1, 31):
+            try:
+                await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+                break
+            except TelegramConflictError:
+                wait_s = min(30, 3 * attempt)
+                logger.warning("Conflict (attempt %s/30), %ss kutilmoqda...", attempt, wait_s)
+                await asyncio.sleep(wait_s)
     finally:
-        t.cancel()
+        worker_task.cancel()
+        await asyncio.gather(worker_task, return_exceptions=True)
         await session.close()
+        await runner.cleanup()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
